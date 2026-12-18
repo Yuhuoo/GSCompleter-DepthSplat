@@ -6,11 +6,11 @@ the current GSCompleter implementation it is saved as
 pixels already covered by the context and black denotes holes.  The same mask
 is deliberately reused for all methods.
 
-For PSNR, the error is averaged over the selected pixels only.  SSIM, LPIPS,
-and FID use a GT-composited crop: pixels outside the selected region are copied
-from GT, then the tight region bounding box is resized to a fixed size.  This
-keeps those metrics focused on the selected region without introducing black
-background artifacts at the mask boundary.
+PSNR is computed only on selected pixels. SSIM and spatial LPIPS are computed
+on the original images, then their spatial maps are averaged inside the fixed
+mask (local windows/receptive fields still see neighboring pixels). FID
+compares distributions of complete, unmodified target-view images and is not
+a region metric. No GT pixels are copied into predictions.
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ from typing import Dict, Iterable, List, Tuple
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
 from lpips import LPIPS
 from skimage.metrics import structural_similarity
@@ -103,42 +102,24 @@ def image_path(root: Path, scene: str, target_id: int, suffix: str = "") -> Path
     return root / "images" / scene / "color" / f"{target_id:06d}{suffix}.png"
 
 
-def active_bbox(mask: torch.Tensor) -> Tuple[int, int, int, int]:
-    ys, xs = torch.where(mask)
-    if ys.numel() == 0:
-        raise ValueError("Selected region is empty")
-    return int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
-
-
-def composited_crop(gt: torch.Tensor, pred: torch.Tensor, mask: torch.Tensor, size: int) -> torch.Tensor:
-    """Copy GT outside mask and crop the selected region to a fixed square."""
-    y0, y1, x0, x1 = active_bbox(mask)
-    mask3 = mask.unsqueeze(0)
-    composite = torch.where(mask3, pred, gt)
-    crop = composite[:, y0:y1, x0:x1].unsqueeze(0)
-    return F.interpolate(crop, size=(size, size), mode="bilinear", align_corners=False).squeeze(0)
-
-
 def psnr_region(gt: torch.Tensor, pred: torch.Tensor, mask: torch.Tensor) -> float:
     delta = (gt.clamp(0, 1) - pred.clamp(0, 1))[:, mask]
     mse = float(delta.square().mean()) if delta.numel() else float("nan")
     return float("inf") if mse == 0 else -10.0 * math.log10(mse)
 
 
-def ssim_region(gt_crop: torch.Tensor, pred_crop: torch.Tensor) -> float:
-    # A fixed 11-pixel window is used by the paper's full-image evaluator.
-    gt_np = gt_crop.detach().cpu().numpy()
-    pred_np = pred_crop.detach().cpu().numpy()
-    return float(
-        structural_similarity(
-            gt_np,
-            pred_np,
-            win_size=11,
-            gaussian_weights=True,
-            channel_axis=0,
-            data_range=1.0,
-        )
+def ssim_map(gt: torch.Tensor, pred: torch.Tensor) -> torch.Tensor:
+    # Match the paper's full-image SSIM settings, but retain the local map.
+    _, values = structural_similarity(
+        gt.detach().cpu().numpy(),
+        pred.detach().cpu().numpy(),
+        win_size=11,
+        gaussian_weights=True,
+        channel_axis=0,
+        data_range=1.0,
+        full=True,
     )
+    return torch.from_numpy(np.asarray(values).mean(axis=0))
 
 
 def parse_args() -> argparse.Namespace:
@@ -157,9 +138,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Root containing debug/vis masks. Defaults to --gscompleter-root.",
     )
-    parser.add_argument("--output-dir", type=Path, default=Path("outputs/region_metrics_dl3dv"))
-    parser.add_argument("--region", choices=("completed", "observed", "both"), default="completed")
-    parser.add_argument("--crop-size", type=int, default=256)
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs/region_metrics_masked_dl3dv"))
+    parser.add_argument("--region", choices=("completed", "observed", "both"), default="both")
     parser.add_argument("--limit", type=int, default=None, help="Evaluate only the first N scenes for a dry run.")
     parser.add_argument(
         "--allow-missing",
@@ -192,13 +172,12 @@ def main() -> None:
     }
     mask_root = args.mask_root or args.gscompleter_root
     device = torch.device(args.device)
-    lpips = LPIPS(net="vgg").to(device).eval()
-    regions = ["completed", "observed"] if args.region == "both" else [args.region]
+    lpips = LPIPS(net="vgg", spatial=True).to(device).eval()
     fid_metrics = {
-        region: {method: FrechetInceptionDistance(feature=2048, normalize=True).to(device)
-                 for method in METHOD_NAMES}
-        for region in regions
+        method: FrechetInceptionDistance(feature=2048, normalize=False).to(device)
+        for method in METHOD_NAMES
     }
+    fid_counts = {method: 0 for method in METHOD_NAMES}
     accum: Dict[Tuple[str, str], Dict[str, List[float]]] = {}
     rows: List[dict] = []
     skipped: List[dict] = []
@@ -224,32 +203,45 @@ def main() -> None:
                 skipped.append({"scene": scene, "target": target_id, "reason": str(error)})
                 continue
 
+            valid_regions = []
             for region_name, region_mask in selected_regions(args.region, completion_mask):
                 if not region_mask.any():
                     if not args.allow_missing:
                         raise ValueError(f"Empty {region_name} region for scene={scene}, target={target_id}")
                     skipped.append({"scene": scene, "target": target_id, "region": region_name, "reason": "empty mask"})
                     continue
-                for method, root in roots.items():
-                    pred_path = image_path(root, scene, target_id)
-                    if not pred_path.exists():
-                        if not args.allow_missing:
-                            raise FileNotFoundError(f"Missing {method} prediction: {pred_path}")
+                valid_regions.append((region_name, region_mask))
+
+            if not valid_regions:
+                continue
+            for method, root in roots.items():
+                pred_path = image_path(root, scene, target_id)
+                if not pred_path.exists():
+                    if not args.allow_missing:
+                        raise FileNotFoundError(f"Missing {method} prediction: {pred_path}")
+                    for region_name, _ in valid_regions:
                         skipped.append({"scene": scene, "target": target_id, "region": region_name, "method": method, "reason": f"missing {pred_path}"})
-                        continue
-                    pred = load_rgb(pred_path)
-                    if pred.shape != gt.shape:
-                        raise ValueError(f"Prediction/GT shape mismatch: {pred_path} {pred.shape} vs {gt.shape}")
-                    gt_crop = composited_crop(gt, gt, region_mask, args.crop_size)
-                    pred_crop = composited_crop(gt, pred, region_mask, args.crop_size)
+                    continue
+                pred = load_rgb(pred_path)
+                if pred.shape != gt.shape:
+                    raise ValueError(f"Prediction/GT shape mismatch: {pred_path} {pred.shape} vs {gt.shape}")
+                local_ssim = ssim_map(gt, pred)
+                with torch.no_grad():
+                    local_lpips = lpips(
+                        gt.unsqueeze(0).to(device), pred.unsqueeze(0).to(device), normalize=True
+                    )[0, 0].cpu()
+                    if local_lpips.shape != completion_mask.shape:
+                        raise ValueError(f"Spatial LPIPS shape {local_lpips.shape} does not match mask {completion_mask.shape}")
+                    real_uint8 = (gt.unsqueeze(0).clamp(0, 1) * 255).to(torch.uint8).to(device)
+                    fake_uint8 = (pred.unsqueeze(0).clamp(0, 1) * 255).to(torch.uint8).to(device)
+                    fid_metrics[method].update(real_uint8, real=True)
+                    fid_metrics[method].update(fake_uint8, real=False)
+                fid_counts[method] += 1
+
+                for region_name, region_mask in valid_regions:
                     psnr = psnr_region(gt, pred, region_mask)
-                    ssim = ssim_region(gt_crop, pred_crop)
-                    with torch.no_grad():
-                        lpips_value = float(lpips(gt_crop.unsqueeze(0).to(device), pred_crop.unsqueeze(0).to(device), normalize=True).item())
-                    real_uint8 = (gt_crop.unsqueeze(0).clamp(0, 1) * 255).to(torch.uint8).to(device)
-                    fake_uint8 = (pred_crop.unsqueeze(0).clamp(0, 1) * 255).to(torch.uint8).to(device)
-                    fid_metrics[region_name][method].update(real_uint8, real=True)
-                    fid_metrics[region_name][method].update(fake_uint8, real=False)
+                    ssim = float(local_ssim[region_mask].mean())
+                    lpips_value = float(local_lpips[region_mask].mean())
 
                     metric_key = (region_name, method)
                     accum.setdefault(metric_key, {"psnr": [], "ssim": [], "lpips": [], "mask_ratio": []})
@@ -272,16 +264,6 @@ def main() -> None:
 
     summary: List[dict] = []
     for (region, method), values in accum.items():
-        # FID is undefined for fewer than two samples. This also makes LIMIT=1
-        # useful as a pipeline smoke test instead of failing at finalization.
-        if len(values["psnr"]) < 2:
-            fid = None
-        else:
-            try:
-                fid = float(fid_metrics[region][method].compute().item())
-            except Exception as error:
-                print(f"Warning: FID failed for {region}/{method}: {error}")
-                fid = None
         summary.append({
             "region": region,
             "method": method,
@@ -290,8 +272,17 @@ def main() -> None:
             "psnr": float(np.mean(values["psnr"])),
             "ssim": float(np.mean(values["ssim"])),
             "lpips": float(np.mean(values["lpips"])),
-            "fid": fid,
         })
+
+    full_image_fid = []
+    for method in METHOD_NAMES:
+        fid = None
+        if fid_counts[method] >= 2:
+            try:
+                fid = float(fid_metrics[method].compute().item())
+            except Exception as error:
+                print(f"Warning: full-image FID failed for {method}: {error}")
+        full_image_fid.append({"method": method, "num_samples": fid_counts[method], "fid": fid})
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with (args.output_dir / "per_sample.csv").open("w", newline="", encoding="utf-8") as handle:
@@ -300,12 +291,20 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(rows)
     with (args.output_dir / "summary.csv").open("w", newline="", encoding="utf-8") as handle:
-        fieldnames = ["region", "method", "num_samples", "mean_mask_ratio", "psnr", "ssim", "lpips", "fid"]
+        fieldnames = ["region", "method", "num_samples", "mean_mask_ratio", "psnr", "ssim", "lpips"]
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(summary)
+    with (args.output_dir / "full_image_fid.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["method", "num_samples", "fid"])
+        writer.writeheader()
+        writer.writerows(full_image_fid)
     with (args.output_dir / "summary.json").open("w", encoding="utf-8") as handle:
-        json.dump({"index": str(args.index), "mask_root": str(mask_root), "summary": summary, "skipped": skipped}, handle, indent=2)
+        json.dump({
+            "index": str(args.index), "mask_root": str(mask_root),
+            "protocol": "masked native-resolution PSNR/SSIM/spatial LPIPS; unmodified full-image FID",
+            "summary": summary, "full_image_fid": full_image_fid, "skipped": skipped,
+        }, handle, indent=2)
 
     print("\nRegion metric summary")
     for item in summary:
@@ -313,9 +312,12 @@ def main() -> None:
             f"{item['region']:>9} | {item['method']:<14} | "
             f"mask {item['mean_mask_ratio']:.3f} | "
             f"PSNR {item['psnr']:.4f} | SSIM {item['ssim']:.4f} | "
-            f"LPIPS {item['lpips']:.4f} | FID {item['fid'] if item['fid'] is not None else 'n/a'} | "
+            f"LPIPS {item['lpips']:.4f} | "
             f"N={item['num_samples']}"
         )
+    print("\nFull-image FID (not a region metric)")
+    for item in full_image_fid:
+        print(f"{item['method']:<14} | FID {item['fid'] if item['fid'] is not None else 'n/a'} | N={item['num_samples']}")
     if skipped:
         print(f"Skipped {len(skipped)} sample entries; details: {args.output_dir / 'summary.json'}")
 

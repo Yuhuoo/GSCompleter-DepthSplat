@@ -5,7 +5,7 @@ set -euo pipefail
 INDEX_PATH="${INDEX_PATH:-assets/evaluation_index_extrapolation/dl3dv/dl3dv_ctx2_tgt1_n10.json}"
 BASE_OUT="${BASE_OUT:-outputs-5-14/ablation_study-3}"
 SUB_DIR="${SUB_DIR:-dl3dv_ctx2_tgt1_n10_w_dilation}"
-OUTPUT_DIR="${OUTPUT_DIR:-outputs/region_metrics_dl3dv}"
+OUTPUT_DIR="${OUTPUT_DIR:-outputs/region_metrics_masked_dl3dv}"
 LIMIT_ARGS=()
 if [[ -n "${LIMIT:-}" ]]; then
   LIMIT_ARGS=(--limit "$LIMIT")
@@ -18,5 +18,5 @@ python tools/evaluate_region_metrics.py \
   --gscompleter-root "$BASE_OUT/gscompleter/$SUB_DIR" \
   --mask-root "${MASK_ROOT:-$BASE_OUT/gscompleter/$SUB_DIR}" \
   --output-dir "$OUTPUT_DIR" \
-  --region "${REGION:-completed}" \
+  --region "${REGION:-both}" \
   "${LIMIT_ARGS[@]}"
