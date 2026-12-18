@@ -30,7 +30,7 @@ overfit_max_views: 148
 use_index_to_load_chunk: false
 heldout_view_count: 0
 heldout_window: 10
-heldout_context_offset: 2
+heldout_seed: 42
 
 mix_tartanair: false
 no_mix_test_set: true

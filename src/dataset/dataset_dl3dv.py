@@ -51,32 +51,18 @@ class DatasetDL3DVCfg(DatasetCfgCommon):
     use_index_to_load_chunk: Optional[bool] = False
     heldout_view_count: int = 0
     heldout_window: int = 10
-    heldout_context_offset: int = 2
+    heldout_seed: int = 42
 
 
-def select_heldout_indices(context_indices, target_indices, num_views, count, window, offset=2):
-    if count < 0 or window < 1 or offset < 1:
-        raise ValueError("heldout count must be non-negative; window and offset must be positive")
-    if count == 0:
-        return torch.empty(0, dtype=torch.int64)
-    context = context_indices.tolist()
-    target = target_indices.tolist()
-    if len(context) != 2 or context[0] == context[1] or len(target) != 1:
-        raise ValueError("Extrapolation held-out evaluation requires two context views and one target")
+def validate_heldout_indices(scene, views, context, target, num_views, count, window):
     left, right = sorted(context)
-    if target[0] > right:
-        candidates = list(range(right + offset, min(target[0], num_views, window)))
-    elif target[0] < left:
-        candidates = list(range(left - offset, max(target[0], -1), -1))
-        candidates = [i for i in candidates if 0 <= i < min(num_views, window)]
-    else:
-        raise ValueError("Completion target must be outside the context interval")
-    if len(candidates) < count:
-        raise ValueError(
-            f"Only {len(candidates)} held-out views between context and target "
-            f"at offset {offset}; requested {count}"
-        )
-    return torch.tensor(sorted(candidates[:count]), dtype=torch.int64)
+    if len(views) != count or len(set(views)) != count:
+        raise ValueError(f"{scene}: expected {count} distinct held-out indices, got {views}")
+    for frame in views:
+        if (type(frame) is not int or not 0 <= frame < min(window, num_views)
+                or left <= frame <= right or frame in target):
+            raise ValueError(f"{scene}: invalid held-out frame {frame} for {context} -> {target}")
+    return torch.tensor(views, dtype=torch.int64)
 
 
 class DatasetDL3DV(IterableDataset):
@@ -100,6 +86,17 @@ class DatasetDL3DV(IterableDataset):
         self.cfg = cfg
         self.stage = stage
         self.view_sampler = view_sampler
+        self.heldout_by_scene = {}
+        if stage == "test" and cfg.heldout_view_count:
+            # The evaluation sampler reads only context/target. Reuse the exact draws
+            # saved alongside those views, even when workers visit scenes out of order.
+            index = json.loads(Path(cfg.view_sampler.index_path).read_text(encoding="utf-8"))
+            for scene, entry in index.items():
+                if entry is None:
+                    continue
+                if entry.get("heldout_seed") != cfg.heldout_seed or "heldout" not in entry:
+                    raise ValueError(f"{scene}: rebuild the held-out index with seed {cfg.heldout_seed}")
+                self.heldout_by_scene[scene] = entry["heldout"]
         self.to_tensor = tf.ToTensor()
         if cfg.near != -1:
             self.near = cfg.near
@@ -241,12 +238,14 @@ class DatasetDL3DV(IterableDataset):
                     continue
 
                 for context_indices, target_indices in zip(c_list, t_list):
-                    heldout_indices = select_heldout_indices(
-                        context_indices, target_indices, len(example["images"]),
-                        self.cfg.heldout_view_count if self.stage == "test" else 0,
-                        self.cfg.heldout_window,
-                        self.cfg.heldout_context_offset,
-                    )
+                    heldout_indices = torch.empty(0, dtype=torch.int64)
+                    if self.stage == "test" and self.cfg.heldout_view_count:
+                        heldout_indices = validate_heldout_indices(
+                            scene, self.heldout_by_scene[scene],
+                            context_indices.tolist(), target_indices.tolist(),
+                            len(example["images"]), self.cfg.heldout_view_count,
+                            self.cfg.heldout_window,
+                        )
                     # Load the images.
                     context_images = [
                         example["images"][index.item()] for index in context_indices

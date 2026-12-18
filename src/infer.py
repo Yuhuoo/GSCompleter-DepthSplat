@@ -574,8 +574,8 @@ def inference(cfg_dict: DictConfig):
             "num_views": len(heldout_rows),
             "views_per_scene": heldout_count,
             "window": cfg.dataset.heldout_window,
-            "context_offset": cfg.dataset.heldout_context_offset,
-            "selection": "toward_target_from_nearest_context",
+            "seed": cfg.dataset.heldout_seed,
+            "selection": "uniform_outside_context_interval_excluding_target",
             "scene_mean": {key: float(np.mean(values)) for key, values in heldout_scene_scores.items()},
         }
         try:

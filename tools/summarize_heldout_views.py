@@ -64,11 +64,21 @@ def main():
         raise ValueError("Metrics include scenes absent from the selected held-out index")
     if len(scene_rows) != expected:
         raise ValueError(f"Expected {expected} scenes but evaluated {len(scene_rows)}; check skipped scenes")
+    for scene, rows in scene_rows.items():
+        entry = index[scene]
+        if sorted(row["heldout_index"] for row in rows) != sorted(entry["heldout"]):
+            raise ValueError(f"{scene}: rendered views differ from the sampled index")
+        for row in rows:
+            for field, key in (("context_indices", "context"), ("completion_target", "target")):
+                if row[field] != ",".join(map(str, sorted(entry[key]))):
+                    raise ValueError(f"{scene}: {field} differs from the sampled index")
     counts = {len(rows) for rows in scene_rows.values()}
     if len(counts) != 1:
         raise ValueError(f"Scenes have different held-out view counts: {counts}")
 
     summary = {"num_scenes": len(scene_rows), "num_views": len(paired),
+               "seed": index[paired[0]["scene"]]["heldout_seed"],
+               "selection": "uniform_outside_context_interval_excluding_target",
                "views_per_scene": counts.pop(), "metrics": {}}
     for metric in METRICS:
         base = [mean(float(row[f"baseline_{metric}"]) for row in rows)
