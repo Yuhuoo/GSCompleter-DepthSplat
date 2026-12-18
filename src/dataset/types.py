@@ -25,6 +25,7 @@ class BatchedViews(TypedDict, total=False):
 class BatchedExample(TypedDict, total=False):
     target: BatchedViews
     context: BatchedViews
+    heldout: BatchedViews
     scene: list[str]
 
 
@@ -40,6 +41,7 @@ class UnbatchedViews(TypedDict, total=False):
 class UnbatchedExample(TypedDict, total=False):
     target: UnbatchedViews
     context: UnbatchedViews
+    heldout: UnbatchedViews
     scene: str
 
 

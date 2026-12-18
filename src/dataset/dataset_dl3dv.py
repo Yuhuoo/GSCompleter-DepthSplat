@@ -49,6 +49,22 @@ class DatasetDL3DVCfg(DatasetCfgCommon):
     overfit_max_views: Optional[int] = None
     sort_context_index: Optional[bool] = False
     use_index_to_load_chunk: Optional[bool] = False
+    heldout_view_count: int = 0
+    heldout_window: int = 10
+
+
+def select_heldout_indices(context_indices, target_indices, num_views, count, window):
+    if count < 0 or window < 1:
+        raise ValueError("heldout_view_count must be non-negative and heldout_window positive")
+    if count == 0:
+        return torch.empty(0, dtype=torch.int64)
+    excluded = set(context_indices.tolist()) | set(target_indices.tolist())
+    candidates = [i for i in range(min(num_views, window)) if i not in excluded]
+    targets = target_indices.tolist()
+    candidates.sort(key=lambda i: (min(abs(i - t) for t in targets), i))
+    if len(candidates) < count:
+        raise ValueError(f"Only {len(candidates)} unused views in the held-out window; requested {count}")
+    return torch.tensor(sorted(candidates[:count]), dtype=torch.int64)
 
 
 class DatasetDL3DV(IterableDataset):
@@ -213,6 +229,11 @@ class DatasetDL3DV(IterableDataset):
                     continue
 
                 for context_indices, target_indices in zip(c_list, t_list):
+                    heldout_indices = select_heldout_indices(
+                        context_indices, target_indices, len(example["images"]),
+                        self.cfg.heldout_view_count if self.stage == "test" else 0,
+                        self.cfg.heldout_window,
+                    )
                     # Load the images.
                     context_images = [
                         example["images"][index.item()] for index in context_indices
@@ -234,6 +255,14 @@ class DatasetDL3DV(IterableDataset):
                         # some data might be corrupted
                         continue
 
+                    if heldout_indices.numel():
+                        try:
+                            heldout_images = self.convert_images(
+                                [example["images"][index.item()] for index in heldout_indices]
+                            )
+                        except OSError:
+                            continue
+
                     # Skip the example if the images don't have the right shape.
                     expected_shape = tuple(
                         [3, *self.cfg.ori_image_shape]
@@ -244,6 +273,7 @@ class DatasetDL3DV(IterableDataset):
 
                     if self.cfg.skip_bad_shape and (
                         context_image_invalid or target_image_invalid
+                        or (heldout_indices.numel() and heldout_images.shape[1:] != expected_shape)
                     ):
                         print(
                             f"Skipped bad example {example['key']}. Context shape was "
@@ -261,6 +291,9 @@ class DatasetDL3DV(IterableDataset):
                         # print('invalid extrinsics')
                         continue
 
+                    if heldout_indices.numel() and not torch.isfinite(extrinsics[heldout_indices]).all():
+                        continue
+
                     # check the extrinsics: translation could be very large
                     # https://github.com/DL3DV-10K/Dataset/issues/34
                     if (extrinsics[context_indices][:, :3, 3] > 1e3).any():
@@ -271,11 +304,20 @@ class DatasetDL3DV(IterableDataset):
                         # print('extremely large camera translation')
                         continue
 
+                    if heldout_indices.numel() and (extrinsics[heldout_indices][:, :3, 3] > 1e3).any():
+                        continue
+
                     if not torch.allclose(torch.det(extrinsics[context_indices][:, :3, :3]), torch.det(extrinsics[context_indices][:, :3, :3]).new_tensor(1)):
                         # print('invalid extrinsics')
                         continue
                     if not torch.allclose(torch.det(extrinsics[target_indices][:, :3, :3]), torch.det(extrinsics[target_indices][:, :3, :3]).new_tensor(1)):
                         # print('invalid extrinsics')
+                        continue
+
+                    if heldout_indices.numel() and not torch.allclose(
+                        torch.det(extrinsics[heldout_indices][:, :3, :3]),
+                        torch.ones(len(heldout_indices), dtype=extrinsics.dtype),
+                    ):
                         continue
 
                     nf_scale = 1.0
@@ -302,6 +344,16 @@ class DatasetDL3DV(IterableDataset):
                         },
                         "scene": scene,
                     }
+
+                    if heldout_indices.numel():
+                        example_out["heldout"] = {
+                            "extrinsics": extrinsics[heldout_indices],
+                            "intrinsics": intrinsics[heldout_indices],
+                            "image": heldout_images,
+                            "near": self.get_bound("near", len(heldout_indices)) / nf_scale,
+                            "far": self.get_bound("far", len(heldout_indices)) / nf_scale,
+                            "index": heldout_indices,
+                        }
 
                     if self.stage == "train" and self.cfg.augment:
                         example_out = apply_augmentation_shim(example_out)

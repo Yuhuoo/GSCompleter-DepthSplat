@@ -214,6 +214,9 @@ def inference(cfg_dict: DictConfig):
     cfg = load_typed_root_config(cfg_dict)
     if cfg.test.save_scene_metrics and not cfg.test.compute_scores:
         raise ValueError("test.save_scene_metrics requires test.compute_scores=true")
+    heldout_count = getattr(cfg.dataset, "heldout_view_count", 0)
+    if heldout_count and not cfg.test.compute_scores:
+        raise ValueError("Held-out evaluation requires test.compute_scores=true")
     set_cfg(cfg_dict)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -251,12 +254,15 @@ def inference(cfg_dict: DictConfig):
     # reset_real_features=False 允许跨 batch 累积特征
     print(cyan("Initializing FID Metric..."))
     fid_metric = FrechetInceptionDistance(feature=2048, normalize=True).to(device)
+    heldout_fid = FrechetInceptionDistance(feature=2048, normalize=True).to(device) if heldout_count else None
 
     # 数据格式转换器 (Data Shim)
     data_shim = get_data_shim(encoder)
     
     # 指标容器
     test_step_outputs = {"psnr": [], "ssim": [], "lpips": []}
+    heldout_rows = []
+    heldout_scene_scores = {"psnr": [], "ssim": [], "lpips": []}
     scene_metric_rows = []
     time_skip_steps_dict = {"encoder": 0, "decoder": 0}
     runtime_records = []
@@ -295,7 +301,9 @@ def inference(cfg_dict: DictConfig):
         # Data Shim & Move to Device
         batch = data_shim(batch)
         batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-        for k in ["context", "target"]:
+        for k in ["context", "target", "heldout"]:
+            if k not in batch:
+                continue
             batch[k] = {nk: nv.to(device) if isinstance(nv, torch.Tensor) else nv for nk, nv in batch[k].items()}
 
         (scene,) = batch["scene"]
@@ -429,6 +437,51 @@ def inference(cfg_dict: DictConfig):
                     test_step_outputs["ctx_ssim"].append(compute_ssim(rgb_context_gt, context_images_prob[0]).mean().item())
                     test_step_outputs["ctx_lpips"].append(compute_lpips(rgb_context_gt, context_images_prob[0]).mean().item())
 
+            if heldout_count:
+                if "heldout" not in batch:
+                    raise ValueError(f"No held-out views were loaded for scene {scene}")
+                heldout = batch["heldout"]
+                context_ids = set(batch["context"]["index"][0].tolist())
+                target_ids = set(batch["target"]["index"][0].tolist())
+                heldout_ids = heldout["index"][0].tolist()
+                if context_ids.intersection(heldout_ids) or target_ids.intersection(heldout_ids):
+                    raise ValueError(f"Held-out views overlap inputs or completion target in {scene}")
+                scene_heldout = {key: [] for key in heldout_scene_scores}
+                # Only the completed Gaussians and held-out camera enter the renderer.
+                with torch.no_grad():
+                    for view_pos, heldout_id in enumerate(heldout_ids):
+                        render = decoder.forward(
+                            gaussians,
+                            heldout["extrinsics"][:, view_pos:view_pos + 1],
+                            heldout["intrinsics"][:, view_pos:view_pos + 1],
+                            heldout["near"][:, view_pos:view_pos + 1],
+                            heldout["far"][:, view_pos:view_pos + 1], (h, w), depth_mode=None,
+                        )
+                        predicted = render.color[0, 0].clamp(0, 1)
+                        ground_truth = heldout["image"][0, view_pos].clamp(0, 1)
+                        scores = {
+                            "psnr": compute_psnr(ground_truth[None], predicted[None]).mean().item(),
+                            "ssim": compute_ssim(ground_truth[None], predicted[None]).mean().item(),
+                            "lpips": compute_lpips(ground_truth[None], predicted[None]).mean().item(),
+                        }
+                        heldout_rows.append({
+                            "scene": str(scene),
+                            "context_indices": ",".join(map(str, sorted(context_ids))),
+                            "completion_target": ",".join(map(str, sorted(target_ids))),
+                            "heldout_index": int(heldout_id),
+                            **scores,
+                        })
+                        for key, score in scores.items():
+                            scene_heldout[key].append(score)
+                        heldout_fid.update((ground_truth[None] * 255).to(torch.uint8), real=True)
+                        heldout_fid.update((predicted[None] * 255).to(torch.uint8), real=False)
+                        if cfg.test.save_image:
+                            save_image(predicted, output_dir / "heldout_images" / scene / f"{heldout_id:06d}.png")
+                            if cfg.test.save_gt_image:
+                                save_image(ground_truth, output_dir / "heldout_images" / scene / f"{heldout_id:06d}_gt.png")
+                for key, values in scene_heldout.items():
+                    heldout_scene_scores[key].append(float(np.mean(values)))
+
             if cfg.test.save_virtual_video:
 
                 base_c2w = batch["target"]["extrinsics"][0, 0]
@@ -512,6 +565,32 @@ def inference(cfg_dict: DictConfig):
         except Exception as e:
             print(f"{Fore.RED}Failed to compute FID (possibly too few samples or OOM): {e}{Fore.RESET}")
             final_results["fid"] = -1.0 
+
+    if heldout_count:
+        if not heldout_rows:
+            raise ValueError("No held-out views evaluated; check the index and dataset")
+        heldout_summary = {
+            "num_scenes": len(heldout_scene_scores["psnr"]),
+            "num_views": len(heldout_rows),
+            "views_per_scene": heldout_count,
+            "window": cfg.dataset.heldout_window,
+            "scene_mean": {key: float(np.mean(values)) for key, values in heldout_scene_scores.items()},
+        }
+        try:
+            heldout_summary["fid"] = heldout_fid.compute().item()
+        except Exception as e:
+            print(f"Held-out FID unavailable: {e}")
+            heldout_summary["fid"] = None
+        heldout_fid.reset()
+        with (output_dir / "heldout_metrics_summary.json").open("w") as handle:
+            json.dump(heldout_summary, handle, indent=2)
+        with (output_dir / "per_heldout_view_metrics.csv").open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=[
+                "scene", "context_indices", "completion_target", "heldout_index", "psnr", "ssim", "lpips",
+            ])
+            writer.writeheader()
+            writer.writerows(heldout_rows)
+        print(f"Held-out results: {heldout_summary}")
 
     print(f"Fallback_cnt:{encoder._cnt_fallback}")
 

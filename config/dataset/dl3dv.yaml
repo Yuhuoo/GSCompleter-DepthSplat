@@ -28,6 +28,8 @@ test_times_per_scene: 1
 ori_image_shape: [270, 480]
 overfit_max_views: 148
 use_index_to_load_chunk: false
+heldout_view_count: 0
+heldout_window: 10
 
 mix_tartanair: false
 no_mix_test_set: true

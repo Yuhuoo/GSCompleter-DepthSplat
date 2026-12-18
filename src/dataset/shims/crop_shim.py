@@ -118,8 +118,11 @@ def apply_crop_shim_to_views(views: AnyViews, shape: tuple[int, int]) -> AnyView
 
 def apply_crop_shim(example: AnyExample, shape: tuple[int, int]) -> AnyExample:
     """Crop images in the example."""
-    return {
+    cropped = {
         **example,
         "context": apply_crop_shim_to_views(example["context"], shape),
         "target": apply_crop_shim_to_views(example["target"], shape),
     }
+    if "heldout" in example:
+        cropped["heldout"] = apply_crop_shim_to_views(example["heldout"], shape)
+    return cropped
