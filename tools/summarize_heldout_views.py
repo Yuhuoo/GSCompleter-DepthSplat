@@ -60,6 +60,8 @@ def main():
 
     index = json.loads(args.index.read_text(encoding="utf-8"))
     expected = len(index) if args.limit <= 0 else min(len(index), args.limit)
+    if not set(scene_rows).issubset(index):
+        raise ValueError("Metrics include scenes absent from the selected held-out index")
     if len(scene_rows) != expected:
         raise ValueError(f"Expected {expected} scenes but evaluated {len(scene_rows)}; check skipped scenes")
     counts = {len(rows) for rows in scene_rows.values()}

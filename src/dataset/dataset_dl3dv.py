@@ -51,19 +51,31 @@ class DatasetDL3DVCfg(DatasetCfgCommon):
     use_index_to_load_chunk: Optional[bool] = False
     heldout_view_count: int = 0
     heldout_window: int = 10
+    heldout_context_offset: int = 2
 
 
-def select_heldout_indices(context_indices, target_indices, num_views, count, window):
-    if count < 0 or window < 1:
-        raise ValueError("heldout_view_count must be non-negative and heldout_window positive")
+def select_heldout_indices(context_indices, target_indices, num_views, count, window, offset=2):
+    if count < 0 or window < 1 or offset < 1:
+        raise ValueError("heldout count must be non-negative; window and offset must be positive")
     if count == 0:
         return torch.empty(0, dtype=torch.int64)
-    excluded = set(context_indices.tolist()) | set(target_indices.tolist())
-    candidates = [i for i in range(min(num_views, window)) if i not in excluded]
-    targets = target_indices.tolist()
-    candidates.sort(key=lambda i: (min(abs(i - t) for t in targets), i))
+    context = context_indices.tolist()
+    target = target_indices.tolist()
+    if len(context) != 2 or context[0] == context[1] or len(target) != 1:
+        raise ValueError("Extrapolation held-out evaluation requires two context views and one target")
+    left, right = sorted(context)
+    if target[0] > right:
+        candidates = list(range(right + offset, min(target[0], num_views, window)))
+    elif target[0] < left:
+        candidates = list(range(left - offset, max(target[0], -1), -1))
+        candidates = [i for i in candidates if 0 <= i < min(num_views, window)]
+    else:
+        raise ValueError("Completion target must be outside the context interval")
     if len(candidates) < count:
-        raise ValueError(f"Only {len(candidates)} unused views in the held-out window; requested {count}")
+        raise ValueError(
+            f"Only {len(candidates)} held-out views between context and target "
+            f"at offset {offset}; requested {count}"
+        )
     return torch.tensor(sorted(candidates[:count]), dtype=torch.int64)
 
 
@@ -233,6 +245,7 @@ class DatasetDL3DV(IterableDataset):
                         context_indices, target_indices, len(example["images"]),
                         self.cfg.heldout_view_count if self.stage == "test" else 0,
                         self.cfg.heldout_window,
+                        self.cfg.heldout_context_offset,
                     )
                     # Load the images.
                     context_images = [

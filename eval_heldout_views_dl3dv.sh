@@ -7,9 +7,10 @@ GPU="${GPU:-0}"
 DATA_ROOT="${DATA_ROOT:-datasets/dl3dv}"
 INDEX_PATH="${INDEX_PATH:-assets/evaluation_index_extrapolation/dl3dv/dl3dv_ctx2_tgt1_n10.json}"
 CHECKPOINT="${CHECKPOINT:-pretrained/depthsplat-gs-base-dl3dv-256x448-randview2-6-02c7b19d.pth}"
-OUTPUT_ROOT="${OUTPUT_ROOT:-outputs/heldout_dl3dv_n10}"
-HELDOUT_COUNT="${HELDOUT_COUNT:-2}"
+OUTPUT_ROOT="${OUTPUT_ROOT:-outputs/heldout_extrapolation_dl3dv_n10}"
+HELDOUT_COUNT="${HELDOUT_COUNT:-1}"
 HELDOUT_WINDOW="${HELDOUT_WINDOW:-10}"
+HELDOUT_CONTEXT_OFFSET="${HELDOUT_CONTEXT_OFFSET:-2}"
 LIMIT="${LIMIT:-}"
 SAVE_IMAGES="${SAVE_IMAGES:-0}"
 
@@ -18,6 +19,7 @@ SAVE_IMAGES="${SAVE_IMAGES:-0}"
 [[ -f "$CHECKPOINT" ]] || { echo "Missing CHECKPOINT: $CHECKPOINT" >&2; exit 1; }
 [[ "$HELDOUT_COUNT" =~ ^[1-9][0-9]*$ ]] || { echo "HELDOUT_COUNT must be positive" >&2; exit 1; }
 [[ "$HELDOUT_WINDOW" =~ ^[1-9][0-9]*$ ]] || { echo "HELDOUT_WINDOW must be positive" >&2; exit 1; }
+[[ "$HELDOUT_CONTEXT_OFFSET" =~ ^[1-9][0-9]*$ ]] || { echo "HELDOUT_CONTEXT_OFFSET must be positive" >&2; exit 1; }
 [[ "$SAVE_IMAGES" == 0 || "$SAVE_IMAGES" == 1 ]] || { echo "SAVE_IMAGES must be 0 or 1" >&2; exit 1; }
 if [[ -n "$LIMIT" ]]; then
   [[ "$LIMIT" =~ ^[1-9][0-9]*$ ]] || { echo "LIMIT must be positive" >&2; exit 1; }
@@ -26,8 +28,12 @@ else
   unset RUNTIME_LIMIT || true
 fi
 
-echo "DL3DV held-out experiment: fixed context/target from $INDEX_PATH"
-echo "Held-out: $HELDOUT_COUNT closest unused frames in first $HELDOUT_WINDOW views"
+HELDOUT_INDEX="$OUTPUT_ROOT/heldout_extrapolation_index.json"
+python tools/build_heldout_extrapolation_index.py \
+  --input "$INDEX_PATH" --output "$HELDOUT_INDEX" \
+  --window "$HELDOUT_WINDOW" --offset "$HELDOUT_CONTEXT_OFFSET" --count "$HELDOUT_COUNT"
+echo "DL3DV held-out experiment: fixed context/target from $HELDOUT_INDEX"
+echo "Held-out: $HELDOUT_COUNT view(s) toward target, starting $HELDOUT_CONTEXT_OFFSET frame(s) from the nearest context"
 
 run_case() {
   local method="$1" refinement=false
@@ -63,9 +69,10 @@ run_case() {
     "dataset.roots=[$DATA_ROOT]" \
     dataset/view_sampler=evaluation \
     dataset.view_sampler.num_context_views=2 \
-    "dataset.view_sampler.index_path=$INDEX_PATH" \
+    "dataset.view_sampler.index_path=$HELDOUT_INDEX" \
     "dataset.heldout_view_count=$HELDOUT_COUNT" \
     "dataset.heldout_window=$HELDOUT_WINDOW" \
+    "dataset.heldout_context_offset=$HELDOUT_CONTEXT_OFFSET" \
     model.encoder.num_scales=2 \
     model.encoder.upsample_factor=4 \
     model.encoder.lowest_feature_resolution=8 \
@@ -93,5 +100,5 @@ python tools/summarize_heldout_views.py \
   --generated-only "$OUTPUT_ROOT/generated-only" \
   --ours "$OUTPUT_ROOT/gscompleter" \
   --output "$OUTPUT_ROOT" \
-  --index "$INDEX_PATH" \
+  --index "$HELDOUT_INDEX" \
   --limit "${LIMIT:-0}"
