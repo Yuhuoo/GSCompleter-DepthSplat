@@ -2,13 +2,14 @@
 # Table III: fixed DL3DV n=10, two contexts and one original target per scene.
 # Run from either directory in the environment for the selected backbone.
 # MODE=paired: existing per_target.csv; MODE=png: saved renders and GT.
-# MODE=infer: run both models, then score their float CSVs; MODE=float: reuse CSVs.
+# Default MODE=infer: rerun baseline and GSCompleter, then score their float CSVs.
+# MODE=float: reuse existing per_scene_metrics.csv files.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INDEX="$ROOT/assets/evaluation_index_extrapolation/dl3dv/dl3dv_ctx2_tgt1_n10.json"
 VERIFY="$ROOT/tools/verify_dl3dv_scene_stats.py"
-MODE="${MODE:-paired}"
+MODE="${MODE:-infer}"
 BACKBONE="${BACKBONE:-depthsplat}"
 export CUDA_VISIBLE_DEVICES="${GPU:-0}"
 
@@ -16,11 +17,6 @@ case "${BACKBONE,,}" in
   depthsplat)
     cd "$ROOT"
     name=DepthSplat
-    old=outputs-5-14/ablation_study-3
-    split=dl3dv_ctx2_tgt1_n10_w_dilation
-    BASELINE_ROOT="${BASELINE_ROOT:-$old/baseline/$split}"
-    OURS_ROOT="${OURS_ROOT:-$old/gscompleter/$split}"
-    PAIRED_ROOT="${PAIRED_ROOT:-outputs/paired_stats_dl3dv}"
     CHECKPOINT="${CHECKPOINT:-pretrained/depthsplat-gs-base-dl3dv-256x448-randview2-6-02c7b19d.pth}"
     DATA_ROOT="${DATA_ROOT:-datasets/dl3dv}"
     encoder=(model.encoder.upsample_factor=4 model.encoder.lowest_feature_resolution=8)
@@ -28,9 +24,6 @@ case "${BACKBONE,,}" in
   volsplat)
     cd "${VOL_ROOT:-$ROOT/../GSCompleter-VolSplat}"
     name=VolSplat
-    BASELINE_ROOT="${BASELINE_ROOT:-outputs/volsplat-re10k-dl3dv-baseline}"
-    OURS_ROOT="${OURS_ROOT:-outputs/volsplat-re10k-dl3dv-ours}"
-    PAIRED_ROOT="${PAIRED_ROOT:-outputs/paired_stats_dl3dv_volsplat}"
     CHECKPOINT="${CHECKPOINT:-${VOLSPLAT_RE10K_WEIGHTS:-models/volsplat-re10k-256x256.ckpt}}"
     DATA_ROOT="${DATA_ROOT:-${VOLSPLAT_DL3DV_ROOT:-datasets/dl3dv}}"
     encoder=(model.encoder.upsample_factor=2 model.encoder.lowest_feature_resolution=4 trainer.num_nodes=1)
@@ -38,7 +31,7 @@ case "${BACKBONE,,}" in
   *) echo "BACKBONE must be depthsplat or volsplat" >&2; exit 2 ;;
 esac
 
-RUN_DIR="${RUN_DIR:-$PWD/outputs/table_III_check/${MODE}_$(date +%Y%m%d_%H%M%S)}"
+RUN_DIR="${RUN_DIR:-$PWD/outputs-12-19/table_III_check/${MODE}_$(date +%Y%m%d_%H%M%S)}"
 [[ -f "$INDEX" ]] || { echo "Missing index: $INDEX" >&2; exit 1; }
 [[ ! -e "$RUN_DIR" ]] || { echo "Use a new RUN_DIR: $RUN_DIR" >&2; exit 1; }
 echo "Table III | $name | $MODE | $RUN_DIR"
@@ -62,11 +55,17 @@ infer() {
     test.save_image=true test.save_gt_image=true test.render_context=false \
     "test.using_refinement=$flag" "test.using_stereo_anchor=$flag" \
     "test.using_depth_alignment=$flag" "test.using_rc_register=$flag" \
-    "test.using_mv_refinement=$flag" "${extra[@]}" hydra.output_subdir=null
+    "test.using_mv_refinement=$flag" "${extra[@]}" hydra.output_subdir=null \
+    "hydra.run.dir=$RUN_DIR/$tag" hydra.job.chdir=false
 }
 
 case "$MODE" in
   paired)
+    if [[ "$name" == DepthSplat ]]; then
+      PAIRED_ROOT="${PAIRED_ROOT:-outputs/paired_stats_dl3dv}"
+    else
+      PAIRED_ROOT="${PAIRED_ROOT:-outputs/paired_stats_dl3dv_volsplat}"
+    fi
     [[ -f "$PAIRED_ROOT/per_target.csv" ]] || {
       echo "Missing $PAIRED_ROOT/per_target.csv (working directory: $PWD). Set PAIRED_ROOT or use MODE=png/infer." >&2
       exit 1
@@ -85,7 +84,18 @@ case "$MODE" in
     OURS_ROOT="$RUN_DIR/gscompleter"
     source_type=float
     ;;
-  png|float) source_type="$MODE" ;;
+  png|float)
+    if [[ "$name" == DepthSplat ]]; then
+      old=outputs-5-14/ablation_study-3
+      split=dl3dv_ctx2_tgt1_n10_w_dilation
+      BASELINE_ROOT="${BASELINE_ROOT:-$old/baseline/$split}"
+      OURS_ROOT="${OURS_ROOT:-$old/gscompleter/$split}"
+    else
+      BASELINE_ROOT="${BASELINE_ROOT:-outputs/volsplat-re10k-dl3dv-baseline}"
+      OURS_ROOT="${OURS_ROOT:-outputs/volsplat-re10k-dl3dv-ours}"
+    fi
+    source_type="$MODE"
+    ;;
   *) echo "MODE must be paired, png, float or infer" >&2; exit 2 ;;
 esac
 
