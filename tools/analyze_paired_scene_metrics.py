@@ -14,11 +14,13 @@ import re
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-import torch
-from PIL import Image
 from scipy.stats import wilcoxon
+
+if TYPE_CHECKING:
+    import torch
 
 # Make the repository's top-level ``src`` package importable when this file is
 # launched as ``python tools/analyze_paired_scene_metrics.py``.  In that mode
@@ -27,14 +29,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.evaluation.metrics import compute_lpips, compute_psnr, compute_ssim
-
 
 METRICS = ("psnr", "ssim", "lpips")
 TARGET_NAME = re.compile(r"\d{6}\.png$")
 
 
 def parse_args() -> argparse.Namespace:
+    import torch
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-root", type=Path, required=True)
     parser.add_argument("--ours-root", type=Path, required=True)
@@ -58,12 +60,18 @@ def target_images(root: Path) -> dict[Path, Path]:
 
 
 def load_rgb(path: Path, device: torch.device) -> torch.Tensor:
+    import torch
+    from PIL import Image
+
     with Image.open(path) as image:
         array = np.asarray(image.convert("RGB"), dtype=np.float32).copy() / 255.0
     return torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to(device)
 
 
 def compute_metrics(gt: torch.Tensor, prediction: torch.Tensor) -> dict[str, float]:
+    import torch
+    from src.evaluation.metrics import compute_lpips, compute_psnr, compute_ssim
+
     if gt.shape != prediction.shape:
         raise ValueError(f"Prediction/GT shape mismatch: {prediction.shape} vs {gt.shape}")
     with torch.no_grad():
@@ -124,6 +132,8 @@ def summarize(rows: list[dict], bootstrap: int, rng: np.random.Generator) -> dic
 
 
 def main() -> None:
+    import torch
+
     args = parse_args()
     if args.bootstrap < 1:
         raise ValueError("--bootstrap must be positive")
